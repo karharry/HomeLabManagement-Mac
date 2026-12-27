@@ -96,6 +96,10 @@ brew install --cask homelabmanagement
   "Back online" only follows an announced outage; connection changes are logged
   (subsystem `com.karharry.homelabmanagement`); editing a machine no longer wipes
   its saved SSH password; Homebrew is found over non-interactive SSH.
+- **Keychain**: all saved passwords and tokens now live in one Keychain item, so an
+  update asks for access once instead of once per secret. Existing items are moved
+  on first launch (one prompt each, this one time); nothing is deleted unless the
+  copy reads back correctly.
 
 **1.3.0** adds a menu bar item with the machine and alert counts that keeps
 the app running after the window is closed, and an **Open in Menu Bar** start
