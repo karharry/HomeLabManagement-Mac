@@ -1,6 +1,6 @@
 # HomeLab Management — macOS
 
-> Looking for Windows? See **[HomeLabManagement-Windows](https://github.com/karharry/HomeLabManagement-Windows)**.
+> Looking for Windows or Linux? See **[HomeLabManagement-Windows](https://github.com/karharry/HomeLabManagement-Windows)** and **[HomeLabManagement-Linux](https://github.com/karharry/HomeLabManagement-Linux)**.
 
 A native macOS app for monitoring and managing a home
 lab: TrueNAS SCALE, Proxmox VE, Linux (Debian/Ubuntu, Raspberry Pi OS, Arch,
@@ -13,7 +13,7 @@ Bazzite, CachyOS), Windows, Mac, and OPNsense machines, all from one sidebar.
 > for my own setup; your mileage may vary. Forks and PRs are welcome if you
 > want to extend it yourself, but I can't commit to maintaining it actively.
 
-The Windows version lives in its own repo: [HomeLabManagement-Windows](https://github.com/karharry/HomeLabManagement-Windows).
+The Windows and Linux versions live in their own repos: [HomeLabManagement-Windows](https://github.com/karharry/HomeLabManagement-Windows) and [HomeLabManagement-Linux](https://github.com/karharry/HomeLabManagement-Linux).
 
 ## Features
 
