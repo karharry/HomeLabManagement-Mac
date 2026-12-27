@@ -135,6 +135,8 @@ struct WinCPUInfo: Sendable {
     var l2KB: Double = 0
     var l3KB: Double = 0
     var virtualization: Bool?
+    /// Extra label/value rows for the CPU page (Linux: governor, boost, microcode…).
+    var details: [(String, String)] = []
 }
 
 /// What the CPU / GPU pages read, so Linux hosts can reuse the same pages as Windows.
@@ -142,6 +144,10 @@ struct WinCPUInfo: Sendable {
     var cpuInfo: WinCPUInfo { get }
     var cores: [CoreLoad] { get }
     var coreHistory: [String: [Double]] { get }
+}
+
+@MainActor protocol SensorHosting: AnyObject {
+    var sensors: [HWSensor] { get }
 }
 
 @MainActor protocol GPUHosting: AnyObject {
@@ -153,7 +159,7 @@ struct WinCPUInfo: Sendable {
 
 /// Manages a Windows machine over SSH + PowerShell.
 @MainActor @Observable
-final class WindowsSession: MachineSession, CPUHosting, GPUHosting, ConsoleHosting, UserHosting, WireGuardHosting {
+final class WindowsSession: MachineSession, UpdateHosting, CPUHosting, GPUHosting, SensorHosting, ConsoleHosting, UserHosting, WireGuardHosting {
     private let runner = SSHRunner()
     private(set) var hasWireGuard = false
     var wireguardTunnels: [WireGuardTunnel] = []
@@ -385,6 +391,56 @@ final class WindowsSession: MachineSession, CPUHosting, GPUHosting, ConsoleHosti
         softwareLoaded = true
     }
 
+    // Pending Windows Update + winget upgrades, for the Available Updates overview. Best effort: the Update Agent
+    // search can be slow or refused in a non-interactive SSH session, and winget is a per-user alias.
+    var updates: [UpdateItem] = []
+    var updatesChecked = false
+    var updatesError: String?
+    var rebootRequired = false
+
+    func updateWarning() -> String {
+        "Windows updates install in the background as a system task (progress is logged in C:\\ProgramData\\HomeLabManagement\\wu-install.log); the PC is not restarted automatically."
+    }
+
+    func refreshUpdates() async {
+        guard let t = try? await runner.ps(WinScripts.pendingUpdates, ssh) else {
+            updatesError = "Couldn't reach the machine to check for updates."
+            return
+        }
+        let sec = WinParse.sections(t)
+        var items: [UpdateItem] = []
+        for r in WinParse.rows(sec["WUPENDING"]) {
+            let title = r.str("title") ?? "Windows update"
+            let kb = r.str("kb") ?? ""
+            items.append(UpdateItem(id: "wu-\(kb.isEmpty ? title : kb)", name: title, newVersion: kb.isEmpty ? "" : "KB\(kb)",
+                                    isSecurity: !(r.str("sev") ?? "").isEmpty || title.localizedCaseInsensitiveContains("security"),
+                                    source: "Windows Update"))
+        }
+        for g in WingetParse.upgrade(WinParse.rows(sec["WINGET"]).first?.str("text") ?? "") {
+            items.append(UpdateItem(id: "winget-\(g.id)", name: g.name, newVersion: "\(g.current) → \(g.available)", isSecurity: false, source: "winget"))
+        }
+        rebootRequired = WinParse.rows(sec["WUREBOOT"]).first?.flag("reboot") ?? false
+        let ok = WinParse.rows(sec["WUOK"]).first?.str("ok")
+        updatesError = (ok == "1" || ok == "true") ? nil : "Windows Update couldn't be queried over SSH."
+        updates = items
+        updatesChecked = true
+    }
+
+    func upgradeAll() async -> String {
+        var parts: [String] = []
+        if updates.contains(where: { $0.source == "winget" }) {
+            let out = (try? await runner.ps(WinScripts.wingetUpgrade, ssh)) ?? "winget isn't available to this SSH user."
+            parts.append("== winget ==\n" + out.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if updates.contains(where: { $0.source == "Windows Update" }) {
+            // The Update Agent refuses to install from a remote (SSH) session, so it runs as a one-shot SYSTEM task.
+            let out = (try? await runner.ps(WinScripts.wuInstall, ssh)) ?? ""
+            parts.append("== Windows Update ==\nStarted installing in the background as a system task. It can take several minutes; press Check on this machine later to see what's left.\nLog: C:\\ProgramData\\HomeLabManagement\\wu-install.log\n" + (WinParse.sections(out)["OUT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        await refreshUpdates()
+        return parts.isEmpty ? "Nothing to install." : parts.joined(separator: "\n\n")
+    }
+
     func refreshWindowsUpdates() async {
         guard let t = try? await runner.ps(WinScripts.updates, ssh) else { return }
         let sec = WinParse.sections(t)
@@ -606,6 +662,51 @@ private enum WinScripts {
     '##END'
     """#
 
+    static let pendingUpdates = prelude + "\n" + #"""
+    $wu=@()
+    try{$q=(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0');foreach($u in $q.Updates){$wu+=[pscustomobject]@{title=$u.Title;kb=($u.KBArticleIDs -join ',');sev=[string]$u.MsrcSeverity}};$ok=1}catch{$ok=0}
+    Sx WUPENDING $wu
+    Sx WUOK ([pscustomobject]@{ok=$ok})
+    $rb=[bool](Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    Sx WUREBOOT ([pscustomobject]@{reboot=$rb})
+    $wg=''
+    try{$wg=(& winget upgrade --accept-source-agreements --disable-interactivity 2>&1|Out-String -Width 300)}catch{}
+    Sx WINGET ([pscustomobject]@{text=$wg})
+    '##END'
+    """#
+
+    static let wingetUpgrade = #"""
+    try{ & winget upgrade --all --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1|Out-String -Width 200 }catch{ "winget isn't available to this SSH user: $_" }
+    """#
+
+    static let wuInstall = prelude + "\n" + #"""
+    $dir='C:\ProgramData\HomeLabManagement'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $task=@'
+    $log='C:\ProgramData\HomeLabManagement\wu-install.log'
+    "[started] $(Get-Date)" | Out-File $log
+    try{
+     $s=New-Object -ComObject Microsoft.Update.Session
+     $r=$s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')
+     if($r.Updates.Count -eq 0){"nothing to install" | Out-File $log -Append}
+     else{
+      $c=New-Object -ComObject Microsoft.Update.UpdateColl
+      foreach($u in $r.Updates){if(-not $u.EulaAccepted){$u.AcceptEula()};[void]$c.Add($u)}
+      $d=$s.CreateUpdateDownloader();$d.Updates=$c;$dr=$d.Download();"download result code: $($dr.ResultCode)" | Out-File $log -Append
+      $i=$s.CreateUpdateInstaller();$i.Updates=$c;$ir=$i.Install()
+      for($k=0;$k -lt $c.Count;$k++){"$($c.Item($k).Title): result $($ir.GetUpdateResult($k).ResultCode)" | Out-File $log -Append}
+      "install result code: $($ir.ResultCode); reboot required: $($ir.RebootRequired)" | Out-File $log -Append
+     }
+    }catch{"error: $_" | Out-File $log -Append}
+    "[finished] $(Get-Date)" | Out-File $log -Append
+    '@
+    Set-Content -Path "$dir\wu-install.ps1" -Value $task -Encoding UTF8
+    $a=schtasks /Create /TN HomeLabWU /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dir\wu-install.ps1" /SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /F 2>&1|Out-String
+    $b=schtasks /Run /TN HomeLabWU 2>&1|Out-String
+    Write-Output "##OUT"; Write-Output $a; Write-Output $b
+    '##END'
+    """#
+
     static let updates = prelude + "\n" + #"""
     Sx HOTFIX (Get-HotFix -ErrorAction SilentlyContinue|select HotFixID,@{n='date';e={if($_.InstalledOn){$_.InstalledOn.ToString('yyyy-MM-dd')}}})
     Sx WU ([pscustomobject]@{state=(Get-Service wuauserv -ErrorAction SilentlyContinue).Status.ToString()})
@@ -650,6 +751,30 @@ private extension Dictionary where Key == String, Value == Any {
         return nil
     }
     func flag(_ k: String) -> Bool? { (self[k] as? NSNumber)?.boolValue }
+}
+
+enum WingetParse {
+    /// Parses `winget upgrade`'s fixed-width table without relying on English headers: the dashed separator marks
+    /// the table, the line above it is the header, and columns start where header words start (padded with 2+ spaces).
+    /// Expected order: Name, Id, Version, Available[, Source].
+    static func upgrade(_ text: String) -> [(name: String, id: String, current: String, available: String)] {
+        let lines = text.components(separatedBy: .newlines)
+        guard let sep = lines.firstIndex(where: { let t = $0.trimmingCharacters(in: .whitespaces); return t.count > 20 && t.allSatisfy { $0 == "-" } }), sep > 0,
+              let re = try? NSRegularExpression(pattern: #"\S+(?: \S+)*"#) else { return [] }
+        let header = lines[sep - 1]
+        let starts = re.matches(in: header, range: NSRange(header.startIndex..., in: header)).map { $0.range.location }
+        guard starts.count >= 4 else { return [] }
+        func cell(_ l: String, _ i: Int) -> String {
+            let chars = Array(l)
+            let a = min(starts[i], chars.count), b = i + 1 < starts.count ? min(starts[i + 1], chars.count) : chars.count
+            return String(chars[a..<max(a, b)]).trimmingCharacters(in: .whitespaces)
+        }
+        return lines[(sep + 1)...].compactMap { l in
+            guard !l.trimmingCharacters(in: .whitespaces).isEmpty, l.count > starts[3] else { return nil }
+            let n = cell(l, 0), a = cell(l, 3)
+            return n.isEmpty || a.isEmpty ? nil : (n, cell(l, 1), cell(l, 2), a)
+        }
+    }
 }
 
 private enum WinParse {

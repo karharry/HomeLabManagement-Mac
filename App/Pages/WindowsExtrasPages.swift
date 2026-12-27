@@ -24,6 +24,11 @@ struct WindowsCPUPage: View {
                             }
                         }
                     }
+                    if !w.cpuInfo.details.isEmpty {
+                        Card(title: "Frequency scaling") {
+                            ForEach(Array(w.cpuInfo.details.enumerated()), id: \.offset) { _, d in StatRow(label: d.0, value: d.1) }
+                        }
+                    }
                     Card(title: "Utilization history") { Sparkline(values: session.cpuHistory, maxValue: 100, height: 100) }
                     Card(title: "Logical processors") {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
@@ -155,14 +160,14 @@ struct WindowsSensorsPage: View {
     @Environment(MachineSession.self) private var session
 
     var body: some View {
-        if let w = session as? WindowsSession {
+        if let w = session as? any SensorHosting {
             Group {
                 if w.sensors.isEmpty {
                     ContentUnavailableView("No sensors found", systemImage: "thermometer.medium",
-                        description: Text(emptyDescription(w)))
+                        description: Text(emptyDescription()))
                 } else {
                     List {
-                        if w.machine.lhmPort > 0 {
+                        if let w = w as? WindowsSession, w.machine.lhmPort > 0 {
                             Section {
                                 Label(w.lhmHTTPWorking == true ? "Reading via LibreHardwareMonitor's Remote Web Server" : "Remote Web Server configured but unreachable — showing WMI data if any",
                                       systemImage: w.lhmHTTPWorking == true ? "checkmark.circle" : "exclamationmark.triangle")
@@ -181,7 +186,8 @@ struct WindowsSensorsPage: View {
         } else { ProgressView() }
     }
 
-    private func emptyDescription(_ w: WindowsSession) -> String {
+    private func emptyDescription() -> String {
+        guard let w = session as? WindowsSession else { return "The kernel's hwmon interface isn't reporting any sensors yet." }
         if w.machine.lhmPort > 0 {
             return w.lhmHTTPWorking == true
                 ? "LibreHardwareMonitor is reachable but isn't reporting any sensors yet."
@@ -190,7 +196,7 @@ struct WindowsSensorsPage: View {
         return "Windows doesn't expose temperatures, fan speeds or voltages on its own. In LibreHardwareMonitor, check \u{201C}Remote Web Server\u{201D} under Options and set its port in this machine's Edit sheet \u{2014} that's more reliable than the WMI path this app also tries automatically."
     }
 
-    private func groups(_ w: WindowsSession) -> [(String, [HWSensor])] {
+    private func groups(_ w: any SensorHosting) -> [(String, [HWSensor])] {
         Dictionary(grouping: w.sensors) { $0.type }
             .sorted { $0.key < $1.key }
             .map { ($0.key, $0.value.sorted { $0.name < $1.name }) }

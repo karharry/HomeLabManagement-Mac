@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menuBar = MenuBar(model: .shared)
+        Appearance.stored.apply()
         Notifier.requestAuthorization()
         Task { try? await Task.sleep(for: .seconds(5)); await UpdateCheck.presentResult(verbose: false) }
         let d = UserDefaults.standard
@@ -19,6 +20,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             // Closing (not minimizing) is what drops the Dock icon and leaves only the menu bar item.
             NSApp.windows.filter(\.canBecomeMain).forEach { d.bool(forKey: "openInMenuBar") ? $0.close() : $0.miniaturize(nil) }
+        }
+    }
+}
+
+/// Manual System / Light / Dark switch (`appearance` default), applied app-wide so menus and sheets follow it too.
+enum Appearance: String, CaseIterable, Identifiable {
+    case system = "System", light = "Light", dark = "Dark"
+    var id: String { rawValue }
+
+    static var stored: Appearance { Appearance(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "") ?? .system }
+
+    @MainActor func apply() {
+        NSApp.appearance = switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
         }
     }
 }

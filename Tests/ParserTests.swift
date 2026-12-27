@@ -84,4 +84,60 @@ final class ParserTests: XCTestCase {
         m.webUrl = "https://x/"
         XCTAssertEqual(m.webAddress?.absoluteString, "https://x/")
     }
+
+    func testStorageSkipsReadOnlyImageMounts() {
+        let fs = LinuxParse.filesystems([
+            "/dev/nvme0n1p3 btrfs 1000 400 600 40% /",
+            "/dev/loop5 squashfs 100 100 0 100% /var/lib/flatpak/x",
+            "foo.AppImage fuse.foo 500 500 0 100% /tmp/.mount_fooAbc",
+            "/dev/sr0 iso9660 700 700 0 100% /run/media/u/DISC",
+            "/dev/sdb1 ext4 900 100 800 11% /run/media/u/USB",
+        ])
+        XCTAssertEqual(fs.map(\.mount), ["/", "/run/media/u/USB"])
+    }
+
+    func testUpdateCategories() {
+        func cat(_ name: String, _ source: String = "") -> UpdateCategory { UpdateItem(id: name, name: name, newVersion: "", isSecurity: false, source: source).category }
+        XCTAssertEqual(cat("Windows Terminal", "winget"), .software)
+        XCTAssertEqual(cat("Bazzite OS image", "rpm-ostree"), .os)
+        XCTAssertEqual(cat("Proxmox VE 8.4 something"), .os)
+        XCTAssertEqual(cat("openssl", "Debian"), .packages)
+        XCTAssertEqual(cat("macOS Tahoe 26.1", "macOS"), .os)
+        XCTAssertEqual(cat("Firefox", "Homebrew Cask"), .software)
+    }
+
+    func testWingetUpgradeTable() {
+        let t = """
+        Name              Id              Version  Available  Source
+        -----------------------------------------------------------
+        Git               Git.Git         2.40.0   2.45.1     winget
+        7-Zip             7zip.7zip       23.01    24.08      winget
+        2 upgrades available.
+        """
+        let r = WingetParse.upgrade(t)
+        XCTAssertEqual(r.map(\.id), ["Git.Git", "7zip.7zip"])
+        XCTAssertEqual(r[0].available, "2.45.1")
+    }
+
+    func testFailingTasksClearAfterLaterSuccess() {
+        func t(_ type: String, _ start: Int, _ status: String) -> PVETask {
+            PVETask(upid: "u\(start)", type: type, taskID: "100", user: "root@pam", node: "pve", start: start, end: start + 5, status: status)
+        }
+        let now = Int(Date().timeIntervalSince1970)
+        let failed = ProxmoxParse.failingTasks([t("aptupdate", now - 300, "command failed"), t("vncproxy", now - 100, "failed"), t("qmstart", now - 200, "OK"), t("qmstart", now - 50, "timeout")], cutoff: .now.addingTimeInterval(-3600))
+        XCTAssertEqual(Set(failed.map(\.type)), ["aptupdate", "qmstart"])
+        let cleared = ProxmoxParse.failingTasks([t("aptupdate", now - 300, "command failed"), t("aptupdate", now - 100, "OK")], cutoff: .now.addingTimeInterval(-3600))
+        XCTAssertTrue(cleared.isEmpty)
+    }
+
+    func testHwmonSensors() {
+        let r = GamingParse.hwmon(["k10temp|0000:00:18.3|temp1_input|Tctl|45500", "nct6798|nct6798.656|fan2_input||1200", "garbage"])
+        XCTAssertEqual(GamingParse.cpuTemperature(r), 45.5)
+        XCTAssertEqual(r.compactMap(GamingParse.sensor).map(\.type), ["Temperature", "Fan"])
+    }
+
+    func testBrewCaskIsSoftware() {
+        let u = MacParse.brewOutdated(#"{"formulae":[{"name":"wget","installed_versions":["1.0"],"current_version":"1.1"}],"casks":[{"name":"firefox","installed_versions":["1"],"current_version":"2"}]}"#)
+        XCTAssertEqual(u.map(\.category), [.packages, .software])
+    }
 }

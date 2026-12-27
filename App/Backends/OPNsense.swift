@@ -76,6 +76,8 @@ final class OPNsenseSession: MachineSession, UpdateHosting {
     var dnsmasqHostsError: String?
     var updates: [UpdateItem] = []
     var updatesChecked = false
+    var updatesError: String?
+    var rebootRequired = false
     var firmwareStatus: String?
     private var prevBytes: (rx: Double, tx: Double, time: Date)?
 
@@ -342,17 +344,28 @@ final class OPNsenseSession: MachineSession, UpdateHosting {
         await refreshDnsmasqHosts()
     }
 
-    // MARK: Updates (status only — a failed remote firewall update can leave the box unreachable)
+    // MARK: Updates
 
     func refreshUpdates() async {
+        updatesError = nil
+        // The status endpoint only reports what the last check found; ask OPNsense to check its mirrors now.
+        do {
+            _ = try await client.post("core/firmware/check")
+            for _ in 0..<24 {
+                try? await Task.sleep(for: .seconds(2.5))
+                let st = (try? await client.get("core/firmware/upgradestatus")) as? [String: Any] ?? [:]
+                if ["done", "error", ""].contains(Self.str(st, "status")) { break }
+            }
+        } catch { updatesError = "Couldn't trigger a firmware check: \(error.localizedDescription)" }
         do {
             let fw = try await client.get("core/firmware/status") as? [String: Any] ?? [:]
             let status = Self.str(fw, "status")
             firmwareStatus = status.isEmpty ? nil : status
+            rebootRequired = ["1", "true"].contains(Self.str(fw, "needs_reboot").lowercased())
             var list: [UpdateItem] = []
             if !["", "none", "none_fetched", "up_to_date", "ok"].contains(status.lowercased()) {
                 let v = Self.str(fw, "new_version", "product_version_new")
-                list.append(UpdateItem(id: "firmware", name: "OPNsense firmware", newVersion: v.isEmpty ? status : v, isSecurity: false))
+                list.append(UpdateItem(id: "firmware", name: "OPNsense firmware", newVersion: v.isEmpty ? status : v, isSecurity: false, source: "firmware"))
             }
             for p in (Self.first(fw, "new_packages", "upgrade_packages") as? [Any]) ?? [] {
                 let d = p as? [String: Any]
@@ -361,10 +374,32 @@ final class OPNsenseSession: MachineSession, UpdateHosting {
             }
             updates = list
             updatesChecked = true
-        } catch { actionError = error.localizedDescription }
+        } catch { updatesError = "Couldn't read the firmware status: \(error.localizedDescription)" }
+    }
+
+    func updateWarning() -> String {
+        "This applies firmware/package updates on the firewall. Kernel/base updates make OPNsense reboot, which drops your internet and VPNs for a few minutes. Make sure you can reach it locally."
     }
 
     func upgradeAll() async -> String {
-        "Applying firmware/package updates remotely isn't offered here — a failed or interrupted firewall update can leave the box unreachable. Use System > Firmware in the OPNsense web UI, on-site or over a connection you trust."
+        do { _ = try await client.post("core/firmware/update") }
+        catch { return "OPNsense rejected the update request: \(error.localizedDescription)" }
+        var log = "", status = ""
+        var started = false          // upgradestatus still shows the previous run until this one starts
+        let began = Date()
+        for _ in 0..<720 {
+            try? await Task.sleep(for: .seconds(5))
+            guard let st = (try? await client.get("core/firmware/upgradestatus")) as? [String: Any] else {
+                // The firewall going away mid-update is normal when it reboots into the new version.
+                log += "\n(lost contact with the firewall — it is probably rebooting to finish the update)"
+                break
+            }
+            status = Self.str(st, "status")
+            let l = Self.str(st, "log"); if !l.isEmpty { log = l }
+            if status == "running" { started = true }
+            if ["done", "error", "reboot"].contains(status), started || Date().timeIntervalSince(began) > 40 { break }
+        }
+        await refreshUpdates()
+        return "Update status: \(status.isEmpty ? "unknown" : status)\n\n\(log)".trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

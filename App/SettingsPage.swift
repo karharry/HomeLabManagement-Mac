@@ -8,6 +8,7 @@ struct SettingsPage: View {
     @AppStorage("alertStoragePct") private var storagePct = 85.0
     @AppStorage("alertMemPct") private var memPct = 92.0
     @AppStorage("alertOfflineMinutes") private var offlineMinutes = 0.0
+    @AppStorage("appearance") private var appearance = Appearance.system.rawValue
     @State private var loginItemError: String?
 
     var body: some View {
@@ -33,18 +34,24 @@ struct SettingsPage: View {
                     Text(loginItemError).font(.caption).foregroundStyle(.orange)
                 }
             }
+            Section("Appearance") {
+                Picker("Theme", selection: $appearance) {
+                    ForEach(Appearance.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                }
+                .onChange(of: appearance) { _, _ in Appearance.stored.apply() }
+            }
             Section("Alerts") {
                 Toggle("Notify when a machine goes offline or raises an alert", isOn: $notifications)
                 Stepper("Storage alert at \(Int(storagePct))% full", value: $storagePct, in: 50...99)
                 Stepper("Memory alert at \(Int(memPct))% used", value: $memPct, in: 50...99)
-                Stepper(offlineMinutes == 0 ? "Offline alert: immediately" : "Offline alert after \(Int(offlineMinutes)) min",
+                Stepper(offlineMinutes == 0 ? "Offline alert after 90 s" : "Offline alert after \(Int(offlineMinutes)) min",
                         value: $offlineMinutes, in: 0...120)
             }
             Text("HomeLab Management \(UpdateCheck.current)").font(.caption).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
         .padding(20)
-        .frame(width: 460, height: 470)
+        .frame(width: 460, height: 540)
         .onAppear { openAtLogin = LoginItem.isEnabled }
     }
 }

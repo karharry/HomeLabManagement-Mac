@@ -19,6 +19,8 @@ struct AlertThresholds {
 enum Notifier {
     private static var prevOnline: [UUID: Bool] = [:]
     private static var prevAlerts: [UUID: Set<String>] = [:]
+    /// Machines for which a "Went offline" notification was shown and not yet followed by "Back online".
+    private static var offlineNotified: Set<UUID> = []
 
     static var enabled: Bool { UserDefaults.standard.object(forKey: "notifications") as? Bool ?? true }
 
@@ -34,14 +36,20 @@ enum Notifier {
         default: return
         }
         let ids = Set(s.alerts.map(\.id))
-        defer { prevOnline[s.id] = online; prevAlerts[s.id] = ids }
-        guard enabled, let was = prevOnline[s.id] else { return }
-        if online != was {
-            if case .failed(let m) = s.state { post(s.displayName, "Went offline: \(m)") } else { post(s.displayName, "Back online") }
-        } else {
-            for a in s.alerts where a.id != "offline" && !(prevAlerts[s.id] ?? []).contains(a.id) {
-                post("\(s.displayName): \(a.title)", a.detail)
-            }
+        let wasKnown = prevOnline[s.id] != nil
+        let before = prevAlerts[s.id] ?? []
+        defer { prevOnline[s.id] = online; if online { prevAlerts[s.id] = ids } }
+        guard enabled else { return }
+        // One failed poll (a stalled mount, a Wi-Fi blip) isn't an outage: announce it only once the machine has been
+        // unreachable for the "Offline alert after" setting (at least 90 s), once per outage.
+        let grace = max(AlertThresholds.current.offlineMinutes * 60, 90)
+        if !online, !offlineNotified.contains(s.id), let since = s.failedSince, Date().timeIntervalSince(since) >= grace {
+            offlineNotified.insert(s.id)
+            if case .failed(let m) = s.state { post(s.displayName, "Went offline: \(m)") }
+        } else if online, offlineNotified.remove(s.id) != nil {
+            post(s.displayName, "Back online")
+        } else if online, wasKnown {
+            for a in s.alerts where a.id != "offline" && !before.contains(a.id) { post("\(s.displayName): \(a.title)", a.detail) }
         }
     }
 

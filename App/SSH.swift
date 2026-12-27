@@ -50,7 +50,8 @@ actor SSHRunner {
         if connectedTo != s { await close() }
         do {
             let c = try await ensureClient(s)
-            let b64 = Data(script.utf8).base64EncodedString()
+            // Non-interactive SSH on macOS has no Homebrew on PATH, so `brew` would look uninstalled.
+            let b64 = Data(("PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; export PATH\n" + script).utf8).base64EncodedString()
             let run = "sh -c \"$(printf %s \(b64) | base64 -d)\""
             let command = (sudo && s.useSudo && s.user != "root")
                 ? "printf '%s\\n' \(Self.quote(s.password)) | sudo -S -p '' \(run)"

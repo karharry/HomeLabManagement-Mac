@@ -28,6 +28,11 @@ extension MachineKind {
              .logs, .users, .console, .alerts]
         case .opnsense:
             [.dashboard, .storage, .network, .services, .dhcpLeases, .dnsmasqHosts, .updates, .alerts]
+        case .proxmox:
+            [.dashboard, .storage, .hardwareInfo, .vms, .network, .firewall, .backups, .cluster, .tasks, .services,
+             .updates, .users, .alerts]
+        case .bazzite, .cachyos:
+            [.dashboard, .storage, .cpu, .gpu, .sensors, .processes, .services, .scheduledTasks, .updates, .logs, .users, .console, .alerts]
         default:
             [.dashboard, .storage, .processes, .services, .scheduledTasks, .updates, .logs, .users, .console, .alerts]
         }
@@ -63,6 +68,9 @@ struct Machine: Codable, Identifiable, Hashable, Sendable {
 
     var webUrl = ""
 
+    // Proxmox VE: node to manage (blank = the node answering the API; usePassword false = API token, true = user@realm + password)
+    var pveNode = ""
+
     /// For Wake-on-LAN.
     var mac = ""
 
@@ -94,6 +102,7 @@ struct Machine: Codable, Identifiable, Hashable, Sendable {
         lhmPort = try c.decodeIfPresent(Int.self, forKey: .lhmPort) ?? 0
         webUrl = try c.decodeIfPresent(String.self, forKey: .webUrl) ?? ""
         mac = try c.decodeIfPresent(String.self, forKey: .mac) ?? ""
+        pveNode = try c.decodeIfPresent(String.self, forKey: .pveNode) ?? ""
     }
 
     var displayName: String {
@@ -105,13 +114,14 @@ struct Machine: Codable, Identifiable, Hashable, Sendable {
         let w = webUrl.trimmingCharacters(in: .whitespaces)
         if !w.isEmpty { return URL(string: w) }
         let h = host.trimmingCharacters(in: .whitespaces)
-        guard (kind == .truenas || kind == .opnsense), !h.isEmpty else { return nil }
+        guard (kind == .truenas || kind == .opnsense || kind == .proxmox), !h.isEmpty else { return nil }
         return URL(string: "\(useTLS ? "https" : "http")://\(h):\(port)")
     }
-    var pinKey: String { "\(host):\(kind == .truenas ? port : port)" }
+    var pinKey: String { "\(host):\(port)" }
     var isValid: Bool {
         guard !host.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         if kind == .truenas { return true }
+        if kind == .proxmox { return !user.trimmingCharacters(in: .whitespaces).isEmpty }
         return !user.trimmingCharacters(in: .whitespaces).isEmpty
     }
 }

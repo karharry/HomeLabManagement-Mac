@@ -23,6 +23,8 @@ struct MachineEditor: View {
         _machine = State(initialValue: existing ?? Machine())
         if let existing {
             _secret = State(initialValue: MachineStore.secret(for: existing.id))
+            // upsert saves this whenever SSH is on, so an empty field would wipe the stored password.
+            _sshPassword = State(initialValue: MachineStore.sshPassword(for: existing.id))
             _fanPassword = State(initialValue: MachineStore.fanPassword(for: existing.id))
             _piholePassword = State(initialValue: MachineStore.piholePassword(for: existing.id))
         }
@@ -52,19 +54,22 @@ struct MachineEditor: View {
                         SecureField("API Key", text: $secret)
                     }
                 }
-                Section("SSH (optional — for VMs and containers)") {
-                    Toggle("Enable SSH", isOn: $machine.sshEnabled)
-                    if machine.sshEnabled {
-                        TextField("SSH Port", value: $machine.sshPort, formatter: NumberFormatter())
-                        TextField("SSH User", text: $machine.sshUser)
-                        SecureField("SSH Password", text: $sshPassword)
-                        Toggle("Use sudo", isOn: $machine.sshSudo)
-                    }
-                }
+                sshSection("SSH (optional — for VMs and containers)")
                 Section("Fan Control (optional — needs a \u{2018}fanctl\u{2019} container)") {
                     TextField("Fan Controller Port", value: $machine.fanPort, formatter: NumberFormatter())
                     SecureField("Fan Controller Password", text: $fanPassword)
                 }
+            } else if machine.kind == .proxmox {
+                Section("Proxmox VE API") {
+                    Toggle("Use HTTPS", isOn: $machine.useTLS)
+                    Toggle("Allow self-signed certificate", isOn: $machine.allowSelfSigned)
+                    TextField("User or API token ID", text: $machine.user, prompt: Text("root@pam  or  root@pam!mytoken"))
+                    SecureField("Password or token secret", text: $secret)
+                    TextField("Node", text: $machine.pveNode, prompt: Text("Optional \u{2014} defaults to the node answering the API"))
+                    Text("An API token (user@realm!name) needs no re-login and works with two-factor accounts; give it a role such as PVEAdmin on / and untick \u{201C}Privilege Separation\u{201D}. With a plain user@realm the password is used to fetch a ticket.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                sshSection("SSH (optional \u{2014} console, apt upgrade and sensors)")
             } else if machine.kind == .opnsense {
                 Section("OPNsense API") {
                     Toggle("Use HTTPS", isOn: $machine.useTLS)
@@ -134,6 +139,18 @@ struct MachineEditor: View {
                                  piholePassword: [.raspios, .arch, .debian].contains(machine.kind) ? piholePassword : nil)
                     dismiss()
                 }.disabled(!machine.isValid || !(machine.mac.isEmpty || WakeOnLAN.parse(machine.mac) != nil))
+            }
+        }
+    }
+
+    private func sshSection(_ title: String) -> some View {
+        Section(title) {
+            Toggle("Enable SSH", isOn: $machine.sshEnabled)
+            if machine.sshEnabled {
+                TextField("SSH Port", value: $machine.sshPort, formatter: NumberFormatter())
+                TextField("SSH User", text: $machine.sshUser)
+                SecureField("SSH Password", text: $sshPassword)
+                Toggle("Use sudo", isOn: $machine.sshSudo)
             }
         }
     }

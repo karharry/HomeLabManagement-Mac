@@ -3,8 +3,8 @@
 > Looking for Windows? See **[HomeLabManagement-Windows](https://github.com/karharry/HomeLabManagement-Windows)**.
 
 A native macOS app for monitoring and managing a home
-lab: TrueNAS SCALE, Linux (Debian/Ubuntu, Raspberry Pi OS, Arch), Windows, Mac,
-and OPNsense machines, all from one sidebar.
+lab: TrueNAS SCALE, Proxmox VE, Linux (Debian/Ubuntu, Raspberry Pi OS, Arch,
+Bazzite, CachyOS), Windows, Mac, and OPNsense machines, all from one sidebar.
 
 > **Project status:** This is a personal tool I built for my own home lab and
 > am sharing as-is, in case it's useful to someone else. I have a full-time
@@ -73,6 +73,29 @@ brew install --cask homelabmanagement
 `/Applications`.
 
 ## What's new
+
+**1.4.2** (version numbers now match the Windows and Linux apps):
+- **Proxmox VE** machines over the REST API (API token or user@realm +
+  password; optional SSH for console, `apt dist-upgrade` and sensors): guests
+  with power / snapshot / clone / migrate / backup / destroy, hardware and SMART,
+  storage content and backups, tasks and logs, cluster, network, firewall, users,
+  updates and alerts.
+- **Bazzite** and **CachyOS** machine kinds: CPU (governor, boost, per-core
+  frequency), AMD / Intel / NVIDIA GPU, hwmon sensors, and rpm-ostree / pacman +
+  Flatpak updates.
+- **Available Updates**: a sidebar group next to All Machines with per-machine
+  pending counts and a cross-machine page (OS / package / software updates, Check,
+  Update, Check all, Update all) that can install updates on every machine kind,
+  including macOS `softwareupdate` and Homebrew over SSH.
+- Machines are grouped under a collapsible **All Machines**; distinct colours for
+  machines, categories and pages; **System / Light / Dark** appearance in Settings.
+- Fixes: read-only image mounts (AppImage, squashfs) no longer raise storage
+  alerts; the benign `bootloader-update` failure on Bazzite is ignored; `df` is
+  time-bounded so a stalled network mount can't mark a machine offline; offline
+  notifications wait for the "Offline alert after" delay (at least 90 s) and
+  "Back online" only follows an announced outage; connection changes are logged
+  (subsystem `com.karharry.homelabmanagement`); editing a machine no longer wipes
+  its saved SSH password; Homebrew is found over non-interactive SSH.
 
 **1.3.0** adds a menu bar item with the machine and alert counts that keeps
 the app running after the window is closed, and an **Open in Menu Bar** start

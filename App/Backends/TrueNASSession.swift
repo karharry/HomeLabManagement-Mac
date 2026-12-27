@@ -233,7 +233,7 @@ private extension Dictionary where Key == String, Value == Any {
 /// Manages a TrueNAS SCALE machine over JSON-RPC-over-WebSocket. SSH (optional) adds VM live stats,
 /// Docker containers, and a console; the fan controller (optional) talks plain HTTP.
 @MainActor @Observable
-final class TrueNASSession: MachineSession, ConsoleHosting {
+final class TrueNASSession: MachineSession, ConsoleHosting, UpdateHosting {
     private var client: TrueNASClient?
     private var cpuRT: Double?
     private var memRT: Double?
@@ -747,6 +747,51 @@ final class TrueNASSession: MachineSession, ConsoleHosting {
     }
 
     // MARK: Updates
+
+    var updatesChecked: Bool { updateStatus != nil }
+    var rebootRequired: Bool { (updateStatus ?? "").localizedCaseInsensitiveContains("reboot required") }
+    var updates: [UpdateItem] {
+        let st = (updateStatus ?? "").lowercased()
+        if st.contains("available") {
+            return [UpdateItem(id: "truenas-os", name: "TrueNAS " + (updateVersion ?? "update"), newVersion: updateVersion ?? "", isSecurity: false, source: "TrueNAS")]
+        }
+        if rebootRequired { return [UpdateItem(id: "truenas-reboot", name: "TrueNAS: reboot to finish an update", newVersion: "", isSecurity: false, source: "TrueNAS")] }
+        return []
+    }
+    /// A pending reboot is not something this page can install.
+    var installableUpdateCount: Int { updates.filter { $0.id == "truenas-os" }.count }
+
+    func refreshUpdates() async { await refreshUpdateStatus() }
+
+    func updateWarning() -> String {
+        "TrueNAS applies the update to a new boot environment; shares and apps stay up until you reboot into it. Don't interrupt it."
+    }
+
+    func upgradeAll() async -> String {
+        guard let c = client else { return "Not connected to TrueNAS." }
+        if rebootRequired { return "An update is already installed and waiting for a reboot — reboot TrueNAS to finish it." }
+        let jobID: Int
+        do {
+            let data = try await c.callRaw("update.run", [["reboot": false]])
+            guard let id = (try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)) as? Int else {
+                return "TrueNAS accepted the request but returned no job."
+            }
+            jobID = id
+        } catch {
+            return "TrueNAS rejected the update request: \(error.localizedDescription)\n\nIf this release changed the update API, start the update from the TrueNAS web UI instead."
+        }
+        var state = "RUNNING", detail = ""
+        for _ in 0..<720 where state == "RUNNING" || state == "WAITING" {
+            try? await Task.sleep(for: .seconds(5))
+            guard let d = try? await c.callRaw("core.get_jobs", [[["id", "=", jobID]]]),
+                  let job = (try? JSONSerialization.jsonObject(with: d) as? [[String: Any]])?.first else { continue }
+            state = job["state"] as? String ?? state
+            if let desc = (job["progress"] as? [String: Any])?["description"] as? String, !desc.isEmpty { detail = desc }
+            if state == "FAILED" || state == "ABORTED", let e = job["error"] as? String { detail = e }
+        }
+        await refreshUpdateStatus()
+        return "Update job \(state). \(detail)".trimmingCharacters(in: .whitespaces) + (state == "SUCCESS" ? "\nReboot TrueNAS to boot into the new version." : "")
+    }
 
     func refreshUpdateStatus() async {
         // update.check_available was removed in newer SCALE; update.status is shaped {code, status:{new_version}, error}.

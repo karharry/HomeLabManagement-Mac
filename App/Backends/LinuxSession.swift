@@ -4,8 +4,8 @@ import Foundation
 /// (Kind-specific extras — Pi-hole, PiKVM, Tailscale, Raspberry Pi telemetry, Arch/apt update
 /// handling — belong to a later phase; this covers the shared core: host/CPU/mem/storage/services/processes.)
 @MainActor @Observable
-final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosting, ConsoleHosting, UserHosting, LogHosting, UpdateHosting, TailscaleHosting, WireGuardHosting {
-    private let runner = SSHRunner()
+final class LinuxSession: MachineSession, CPUHosting, GPUHosting, SensorHosting, ContainerHosting, ConsoleHosting, UserHosting, LogHosting, UpdateHosting, TailscaleHosting, WireGuardHosting {
+    let runner = SSHRunner()
     private var prevCPU: (busy: Double, total: Double)?
     private var prevNet: (rx: Double, tx: Double, time: Date)?
 
@@ -27,6 +27,11 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
     var gpus: [GPUAdapter] = []
     var gpuHistory: [String: GPUHistory] = [:]
     var gpuProcesses: [GPUProcess] = []   // no per-process GPU query on Linux
+    // Bazzite / CachyOS: hwmon sensors and AMD/Intel GPUs read from sysfs (see LinuxGaming.swift)
+    var sensors: [HWSensor] = []
+    var drmGPUs: [GPUAdapter] = []
+    var cpuTemperature: Double?
+    private var lastHardwareSample = Date.distantPast
     private var prevCores: [String: (busy: Double, total: Double)] = [:]
 
     // Power (Intel RAPL + NVIDIA board power), sampled every ~10 s because RAPL needs sudo
@@ -49,7 +54,8 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
     override var navItems: [NavItem] {
         var items = Set(machine.kind.navItems)
         items.insert(.cpu)
-        if hasNvidia { items.insert(.gpu) }
+        if hasNvidia || machine.kind.isGaming { items.insert(.gpu) }
+        if machine.kind.isGaming { items.insert(.sensors) }
         if hasDocker { items.insert(.containers) }
         if hasPihole { items.formUnion([.pihole, .localDNS]) }
         if hasPiKVM { items.insert(.pikvm) }
@@ -65,6 +71,9 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
     var logLines: [String] = []
     var updates: [UpdateItem] = []
     var updatesChecked = false
+    var updatesError: String?
+    var rebootRequired = false
+    private var isOstree = false
     var cronJobs: [String] = []
     var timers: [String] = []
     var piTemp: Double?
@@ -97,7 +106,7 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
     private let containerCollector = SSHRunner()
     private var containersTask: Task<Void, Never>?
 
-    private var ssh: SSHSettings {
+    var ssh: SSHSettings {
         SSHSettings(host: machine.host, port: machine.port, user: machine.user, password: MachineStore.secret(for: machine.id), useSudo: machine.useSudo)
     }
 
@@ -128,7 +137,9 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
 
         services = LinuxParse.services(sec["SVC"] ?? []).sorted { $0.name < $1.name }
         servicesLoaded = true
-        extraAlerts = services.filter { $0.state == "failed" }.map {
+        // bootloader-update.service fails on stock Bazzite without being a real problem (still listed under Services).
+        let benign: Set<String> = machine.kind == .bazzite ? ["bootloader-update"] : []
+        extraAlerts = services.filter { $0.state == "failed" && !benign.contains($0.name) }.map {
             AlertItem(id: "svc-\($0.name)", level: .critical, title: "Service failed: \($0.name)", detail: "")
         }
 
@@ -174,6 +185,10 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
 
         state = .connected
         lastRefresh = .now
+        if machine.kind.isGaming, Date.now.timeIntervalSince(lastHardwareSample) > 10 {
+            lastHardwareSample = .now
+            await sampleHardware()
+        }
         if hasNvidia, let t = try? await runner.sh(LinuxScripts.gpuUtil, ssh) {
             gpuPercent = t.split(whereSeparator: \.isNewline).compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }.max()
         }
@@ -195,11 +210,11 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
     }
 
     func refreshGPUDetail() async {
-        guard let t = try? await runner.sh(LinuxScripts.gpuDetail, ssh) else { return }
-        let info = NVInfo.parse(t)
+        if machine.kind.isGaming { await sampleHardware() }
+        let info = hasNvidia ? NVInfo.parse(try? await runner.sh(LinuxScripts.gpuDetail, ssh)) : []
         gpus = info.enumerated().map { i, n in
             GPUAdapter(id: "\(i)|\(n.name)", name: n.name, vramTotal: n.memTotal, vramUsed: n.memUsed, nvidia: n)
-        }
+        } + drmGPUs
         for g in gpus {
             push(&gpuHistory[g.id, default: GPUHistory()].util, g.util)
             push(&gpuHistory[g.id, default: GPUHistory()].vram, g.vramFraction.map { $0 * 100 })
@@ -465,17 +480,79 @@ final class LinuxSession: MachineSession, CPUHosting, GPUHosting, ContainerHosti
         logLines = t.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
     }
 
+    func updateWarning() -> String {
+        machine.kind == .bazzite ? "Bazzite stages a new OS image; reboot to apply it." : "Kernel and system updates may need a reboot afterwards."
+    }
+
+    /// The package lists are only as fresh as the last `apt update`, so refresh them first (needs sudo; a failure
+    /// is reported but doesn't hide the list). Arch: `checkupdates`-style throwaway db, since `pacman -Sy` alone is unsafe.
     func refreshUpdates() async {
-        let cmd = machine.kind == .arch ? "pacman -Qu 2>/dev/null" : "apt list --upgradable 2>/dev/null | tail -n +2"
-        guard let t = try? await runner.sh(cmd, ssh) else { return }
-        updates = machine.kind == .arch ? LinuxParse.pacmanUpdates(t) : LinuxParse.aptUpdates(t)
+        updatesError = nil
+        let kind = machine.kind
+        var errors: [String] = []
+        var items: [UpdateItem] = []
+        let arch = kind == .arch || kind == .cachyos
+        if kind.isGaming {
+            let info = (try? await runner.sh("(. /etc/os-release; echo \"$ID $ID_LIKE\"); [ -e /run/ostree-booted ] && echo ostree", ssh)) ?? ""
+            isOstree = info.contains("ostree") || info.lowercased().contains("bazzite")
+            do {
+                if isOstree {
+                    let t = try await runner.sh("rpm-ostree upgrade --check 2>&1", ssh, sudo: true, merge: true)
+                    if t.contains("AvailableUpdate") {
+                        let ver = t.range(of: #"Version:\s*(\S+)"#, options: .regularExpression).map { String(t[$0]).replacingOccurrences(of: "Version:", with: "").trimmingCharacters(in: .whitespaces) }
+                        items.append(UpdateItem(id: "rpm-ostree", name: "Bazzite OS image", newVersion: ver ?? "new image", isSecurity: false, source: "rpm-ostree"))
+                    } else if t.localizedCaseInsensitiveContains("error") || t.localizedCaseInsensitiveContains("password") {
+                        errors.append("rpm-ostree check: " + t.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(200))
+                    }
+                    rebootRequired = ((try? await runner.sh("[ -e /run/ostree/staged-deployment ] && echo yes", ssh)) ?? "").contains("yes")
+                } else {
+                    let t = try await runner.sh(LinuxScripts.archCheck, ssh, sudo: true)
+                    items += LinuxParse.pacmanUpdates(t).map { var u = $0; u.source = "pacman"; return u }
+                }
+            } catch { errors.append("System update check failed: \(error.localizedDescription)") }
+            if let fp = try? await runner.sh("flatpak remote-ls --updates --columns=application,version 2>/dev/null", ssh) {
+                for line in fp.split(separator: "\n") {
+                    let f = line.components(separatedBy: "\t")
+                    if let app = f.first?.trimmingCharacters(in: .whitespaces), !app.isEmpty {
+                        items.append(UpdateItem(id: "flatpak-\(app)", name: app, newVersion: f.count > 1 ? f[1].trimmingCharacters(in: .whitespaces) : "", isSecurity: false, source: "flatpak"))
+                    }
+                }
+            }
+        } else {
+            if !arch {
+                if let out = try? await runner.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q 2>&1 | tail -5", ssh, sudo: true, merge: true),
+                   out.contains("E:") || out.contains("password is required") || out.contains("not in the sudoers") {
+                    errors.append("Couldn't refresh the package lists (apt update): " + out.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(300))
+                }
+            }
+            let cmd = arch ? LinuxScripts.archCheck
+                : "apt list --upgradable 2>/dev/null | tail -n +2; echo '---RB---'; [ -e /var/run/reboot-required ] && echo yes"
+            guard let t = try? await runner.sh(cmd, ssh, sudo: arch) else {
+                updatesError = "Couldn't check for updates."
+                return
+            }
+            let parts = t.components(separatedBy: "---RB---")
+            rebootRequired = (parts.count > 1 ? parts[1] : "").contains("yes")
+            items = arch ? LinuxParse.pacmanUpdates(parts[0]) : LinuxParse.aptUpdates(parts[0])
+        }
+        updates = items
+        updatesError = errors.isEmpty ? nil : errors.joined(separator: "; ")
         updatesChecked = true
     }
 
     func upgradeAll() async -> String {
-        let cmd = machine.kind == .arch
-            ? "pacman -Syu --noconfirm"
-            : "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get -y upgrade"
+        let flatpak = "; command -v flatpak >/dev/null 2>&1 && flatpak update -y --noninteractive 2>&1"
+        let cmd: String
+        switch machine.kind {
+        case .bazzite: cmd = "rpm-ostree upgrade 2>&1\(flatpak); echo; echo 'Reboot to apply the new OS image.'"
+        case .cachyos: cmd = "pacman -Syu --noconfirm 2>&1\(flatpak)"
+        case .arch:
+            // PiKVM (Arch) mounts / read-only: its `rw`/`ro` helpers remount it around the upgrade.
+            cmd = "command -v rw >/dev/null 2>&1 && rw; pacman -Syu --noconfirm 2>&1\(flatpak); command -v ro >/dev/null 2>&1 && ro"
+        default:
+            cmd = "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade\(flatpak)"
+                + "; [ -e /var/run/reboot-required ] && echo '*** A reboot is required to finish this update.'"
+        }
         let out = (try? await runner.sh(cmd, ssh, sudo: true, merge: true)) ?? "Failed to run."
         await refreshUpdates()
         return out
@@ -568,7 +645,11 @@ private enum LinuxScripts {
     echo '##NET'
     cat /proc/net/dev
     echo '##DF'
-    df -PT -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 2>/dev/null | tail -n +2
+    # A stalled network mount (CIFS/NFS) makes df hang until the poll times out and the machine looks offline:
+    # bound it, and retry with local filesystems only.
+    T=; command -v timeout >/dev/null 2>&1 && T='timeout -s KILL 10'
+    DFX='-x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660'
+    $T df -PT -B1 $DFX 2>/dev/null | tail -n +2 | grep . || $T df -PT -B1 $DFX -x cifs -x smb3 -x nfs -x nfs4 -x fuse.sshfs 2>/dev/null | tail -n +2
     echo '##SVC'
     systemctl list-units --type=service --all --plain --no-legend --no-pager 2>/dev/null
     echo '##ZPOOL'
@@ -585,6 +666,16 @@ private enum LinuxScripts {
     command -v virsh >/dev/null 2>&1 && echo LIBVIRT
     grep -qE 'vmx|svm' /proc/cpuinfo 2>/dev/null && echo VTX
     echo '##END'
+    """
+
+    /// `pacman -Qu` against a throwaway sync db, so the real package db is never half-updated.
+    static let archCheck = """
+    D=$(mktemp -d /tmp/hlm-pacdb.XXXXXX) || exit 0
+    trap 'rm -rf "$D"' EXIT
+    ln -s /var/lib/pacman/local "$D/local"
+    cp -r /var/lib/pacman/sync "$D/" 2>/dev/null || mkdir -p "$D/sync"
+    pacman -Sy --dbpath "$D" --logfile /dev/null >/dev/null 2>&1
+    pacman -Qu --dbpath "$D" 2>/dev/null
     """
 
     static let gpuUtil = "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null"
@@ -776,6 +867,10 @@ enum LinuxParse {
             let f = line.split(separator: " ", maxSplits: 6, omittingEmptySubsequences: true).map(String.init)
             guard f.count >= 7, let size = Int64(f[2]), let used = Int64(f[3]), size > 0 else { return nil }
             if f[0].hasPrefix("/dev/loop") || f[6].hasPrefix("/var/lib/docker") || f[6].hasPrefix("/snap") || f[1] == "zfs" { return nil }
+            // Read-only image mounts (AppImage, squashfs/erofs, flatpak runtimes) are always 100% full.
+            if ["squashfs", "erofs", "iso9660", "overlay"].contains(f[1])
+                || (f[1].hasPrefix("fuse.") && (f[6].hasPrefix("/tmp/") || f[6].hasPrefix("/run/user/")))
+                || ((f[6].hasPrefix("/tmp/.mount_") || f[6].hasPrefix("/run/user/") || f[6].hasPrefix("/run/media/")) && size == used) { return nil }
             guard seen.insert(f[0] + f[6]).inserted else { return nil }
             return LinuxFS(device: f[0], size: size, used: used, mount: f[6])
         }

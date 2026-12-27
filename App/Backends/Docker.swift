@@ -57,8 +57,23 @@ struct UpdateItem: Sendable, Identifiable, Hashable {
 protocol UpdateHosting: AnyObject {
     var updates: [UpdateItem] { get }
     var updatesChecked: Bool { get }
+    /// Set when the last check couldn't complete (shown on the Available Updates page).
+    var updatesError: String? { get }
+    /// An installed update needs a restart to take effect.
+    var rebootRequired: Bool { get }
+    /// How many of `updates` can be installed from this app (0 = check-only, e.g. Proxmox without SSH).
+    var installableUpdateCount: Int { get }
     func refreshUpdates() async
     func upgradeAll() async -> String
+    /// Extra text for the confirmation dialog (restart risk, etc.).
+    func updateWarning() -> String
+}
+
+extension UpdateHosting {
+    var updatesError: String? { nil }
+    var rebootRequired: Bool { false }
+    var installableUpdateCount: Int { updates.count }
+    func updateWarning() -> String { "Some updates may need a restart afterwards." }
 }
 
 /// Shared by every kind that lists Docker containers over SSH (TrueNAS, Linux, macOS).

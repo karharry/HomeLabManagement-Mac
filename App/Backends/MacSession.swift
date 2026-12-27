@@ -28,6 +28,7 @@ final class MacSession: MachineSession, ContainerHosting, ConsoleHosting, UserHo
     var softwareLoaded = false
     var updates: [UpdateItem] = []
     var updatesChecked = false
+    var updatesError: String?
     var brewOutdatedCount = 0
     var users: [LoggedInUser] = []
     var logLines: [String] = []
@@ -219,8 +220,16 @@ final class MacSession: MachineSession, ContainerHosting, ConsoleHosting, UserHo
 
     // MARK: Updates (softwareupdate + Homebrew)
 
+    func updateWarning() -> String {
+        "macOS system updates are installed with softwareupdate and may restart this Mac automatically (the SSH user must be an admin and, on Apple silicon, the volume owner)."
+    }
+
     func refreshUpdates() async {
-        guard let t = try? await runner.sh(MacScripts.updates, ssh) else { return }
+        updatesError = nil
+        guard let t = try? await runner.sh(MacScripts.updates, ssh) else {
+            updatesError = "Couldn't check for updates."
+            return
+        }
         let parts = t.components(separatedBy: "---BREW---")
         let brewItems = MacParse.brewOutdated(parts.count > 1 ? parts[1] : "")
         updates = MacParse.softwareUpdates(parts.first ?? "") + brewItems
@@ -228,10 +237,35 @@ final class MacSession: MachineSession, ContainerHosting, ConsoleHosting, UserHo
         updatesChecked = true
     }
 
+    /// `brew upgrade` over SSH has no terminal, but casks (uninstallers, pkg installers) call sudo: give sudo a
+    /// throwaway SUDO_ASKPASS helper holding the SSH password (mode 700, deleted right after).
+    private static func brewUpgradeScript(password: String) -> String {
+        let helper = Data("#!/bin/sh\nprintf '%s\\n' \(SSHRunner.quote(password))\n".utf8).base64EncodedString()
+        return """
+        AP=$(mktemp /tmp/hlm-askpass.XXXXXX) || exit 1
+        trap 'rm -f "$AP"' EXIT
+        printf %s \(helper) | base64 -D > "$AP"; chmod 700 "$AP"
+        export SUDO_ASKPASS="$AP" HOMEBREW_NO_ENV_HINTS=1
+        brew upgrade 2>&1
+        """
+    }
+
     func upgradeAll() async -> String {
-        let out = (try? await runner.sh("brew upgrade 2>&1", ssh, sudo: false, merge: true)) ?? "Homebrew isn't installed, or the upgrade failed."
+        var parts: [String] = []
+        let s = ssh
+        if updates.contains(where: { $0.source.hasPrefix("Homebrew") }) {
+            var out = (try? await runner.sh(Self.brewUpgradeScript(password: s.password), s, sudo: false, merge: true)) ?? "Homebrew upgrade failed."
+            if out.contains("command not found") { out = "Homebrew isn't installed on this Mac (looked in /opt/homebrew and /usr/local)." }
+            parts.append("== Homebrew ==\n" + out)
+        }
+        for u in updates where u.source == "macOS" {
+            // --user/--stdinpass lets Apple silicon authorize the install as the volume owner over SSH.
+            let cmd = "printf '%s\\n' \(SSHRunner.quote(s.password)) | softwareupdate --install \(SSHRunner.quote(u.name)) --agree-to-license --restart --user \(SSHRunner.quote(s.user)) --stdinpass 2>&1"
+            let out = (try? await runner.sh(cmd, s, sudo: true, merge: true)) ?? "The connection dropped (the Mac may be restarting to finish the update)."
+            parts.append("== \(u.name) ==\n" + out)
+        }
         await refreshUpdates()
-        return "Note: macOS system updates still need \u{201C}softwareupdate -i -a\u{201D} run manually (it can require a restart). This ran \u{201C}brew upgrade\u{201D} for Homebrew packages:\n\n\(out)"
+        return parts.isEmpty ? "Nothing to install." : parts.joined(separator: "\n\n")
     }
 
     // MARK: Logs
@@ -328,7 +362,12 @@ private enum MacScripts {
     echo '##TOP'
     top -l 1 -n 0 | grep -E '^CPU usage'
     echo '##DF'
-    df -k 2>/dev/null | tail -n +2
+    # A stalled SMB/NFS mount makes df hang; bound it with a watchdog (macOS has no `timeout`).
+    DFT=$(mktemp); df -k >"$DFT" 2>/dev/null & DFP=$!
+    ( sleep 10; kill -9 $DFP ) >/dev/null 2>&1 & DFW=$!
+    wait $DFP 2>/dev/null; kill $DFW 2>/dev/null
+    [ -s "$DFT" ] || df -k -T nonfs,smbfs,afpfs,webdav,autofs >"$DFT" 2>/dev/null
+    tail -n +2 "$DFT"; rm -f "$DFT"
     echo '##LAUNCHD'
     launchctl list 2>/dev/null | tail -n +2
     echo '##NETSTAT'
@@ -386,7 +425,10 @@ private enum MacScripts {
     static let updates = """
     softwareupdate -l 2>&1
     echo '---BREW---'
-    command -v brew >/dev/null 2>&1 && brew outdated --json=v2 2>/dev/null
+    if command -v brew >/dev/null 2>&1; then
+      HOMEBREW_NO_ENV_HINTS=1 brew update --quiet >/dev/null 2>&1
+      brew outdated --json=v2 2>/dev/null
+    fi
     """
 
     static let wireguardStatus = """
@@ -397,7 +439,7 @@ private enum MacScripts {
     """
 }
 
-private struct MacFS { var device: String; var size: Int64; var used: Int64; var mount: String }
+struct MacFS { var device: String; var size: Int64; var used: Int64; var mount: String }
 
 struct MacStartupItem: Sendable, Identifiable, Hashable {
     var label: String
@@ -407,7 +449,7 @@ struct MacStartupItem: Sendable, Identifiable, Hashable {
     var id: String { domain + label }
 }
 
-private enum MacParse {
+enum MacParse {
     static func sections(_ text: String) -> [String: [String]] {
         var out: [String: [String]] = [:]
         var current: String?
@@ -540,7 +582,7 @@ private enum MacParse {
             let t = raw.trimmingCharacters(in: .whitespaces)
             guard t.hasPrefix("* Label:") else { return nil }
             let name = t.replacingOccurrences(of: "* Label:", with: "").trimmingCharacters(in: .whitespaces)
-            return UpdateItem(id: name, name: name, newVersion: "", isSecurity: name.localizedCaseInsensitiveContains("security"))
+            return UpdateItem(id: name, name: name, newVersion: "", isSecurity: name.localizedCaseInsensitiveContains("security"), source: "macOS")
         }
     }
 
@@ -558,7 +600,7 @@ private enum MacParse {
                 return UpdateItem(id: "brew-\(name)", name: name, newVersion: newVersion, isSecurity: false, source: "Homebrew")
             }
         }
-        return items("formulae") + items("casks")
+        return items("formulae") + items("casks").map { var u = $0; u.source = "Homebrew Cask"; return u }
     }
 
     static func who(_ text: String) -> [LoggedInUser] {

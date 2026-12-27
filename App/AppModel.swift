@@ -11,6 +11,9 @@ final class AppModel {
     private(set) var sessions: [UUID: MachineSession] = [:]
     var selectedID: UUID? = MachineStore.selectedID
     private var publisher: Task<Void, Never>?
+    private var updateChecker: Task<Void, Never>?
+    /// Machines whose update check is running (drives the "Checking…" state on the Available Updates page).
+    var checkingUpdates: Set<UUID> = []
 
     init() {
         for m in machines { sessions[m.id] = MachineSession.make(for: m) }
@@ -25,12 +28,33 @@ final class AppModel {
 
     func startAll() {
         for s in sessions.values { s.start() }
+        if updateChecker == nil {
+            // First look shortly after launch, then hourly; offline machines are skipped and picked up next round.
+            updateChecker = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(20))
+                while !Task.isCancelled {
+                    for s in self?.orderedSessions ?? [] where s.isOnline { self?.checkUpdates(s) }
+                    try? await Task.sleep(for: .seconds(3600))
+                }
+            }
+        }
         guard publisher == nil else { return }
         publisher = Task { [weak self] in
             while !Task.isCancelled {
                 self?.publish()
                 try? await Task.sleep(for: .seconds(60))
             }
+        }
+    }
+
+    var totalPendingUpdates: Int { orderedSessions.reduce(0) { $0 + (($1 as? any UpdateHosting)?.updates.count ?? 0) } }
+
+    func checkUpdates(_ s: MachineSession) {
+        guard let u = s as? any UpdateHosting, !checkingUpdates.contains(s.id) else { return }
+        checkingUpdates.insert(s.id)
+        Task {
+            await u.refreshUpdates()
+            checkingUpdates.remove(s.id)
         }
     }
 

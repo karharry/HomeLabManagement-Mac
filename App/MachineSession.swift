@@ -1,10 +1,12 @@
 import Foundation
 import Observation
+import OSLog
 import WidgetKit
 
 enum ConnectionState: Equatable {
     case disconnected, connecting, connected
     case failed(String)
+    var isFailed: Bool { if case .failed = self { true } else { false } }
 }
 
 enum NavItem: String, Identifiable, Hashable, CaseIterable {
@@ -20,6 +22,7 @@ enum NavItem: String, Identifiable, Hashable, CaseIterable {
     case vpn = "VPN"
     case dhcpLeases = "DHCP Leases", localDNS = "Local DNS", dnsmasqHosts = "Static Hosts"
     case history = "History"
+    case hardwareInfo = "Hardware", tasks = "Tasks", backups = "Backups", cluster = "Cluster", firewall = "Firewall"
     var id: String { rawValue }
     var icon: String {
         switch self {
@@ -56,6 +59,11 @@ enum NavItem: String, Identifiable, Hashable, CaseIterable {
         case .localDNS: "text.book.closed"
         case .dnsmasqHosts: "pin"
         case .history: "chart.xyaxis.line"
+        case .hardwareInfo: "memorychip"
+        case .tasks: "checklist"
+        case .backups: "externaldrive.badge.timemachine"
+        case .cluster: "point.3.connected.trianglepath.dotted"
+        case .firewall: "flame"
         }
     }
     var urlName: String { rawValue.lowercased().replacingOccurrences(of: " ", with: "") }
@@ -65,11 +73,11 @@ enum NavItem: String, Identifiable, Hashable, CaseIterable {
 /// this relative order, so the sidebar reads the same everywhere. Dashboard and Alerts stay ungrouped.
 let navGroups: [(title: String?, items: [NavItem])] = [
     (nil, [.dashboard]),
-    ("Hardware", [.storage, .cpu, .gpu, .sensors, .power, .fan, .raspberryPi]),
+    ("Hardware", [.storage, .hardwareInfo, .cpu, .gpu, .sensors, .power, .fan, .raspberryPi]),
     ("Software", [.apps, .vms, .containers, .startup, .software, .scheduledTasks, .updates]),
-    ("Network", [.network, .dhcpLeases, .dnsmasqHosts, .localDNS, .pihole, .tailscale, .vpn, .pikvm]),
-    ("Data", [.datasets, .shares, .dataProtection]),
-    ("System", [.history, .processes, .services, .logs, .users, .console]),
+    ("Network", [.network, .firewall, .dhcpLeases, .dnsmasqHosts, .localDNS, .pihole, .tailscale, .vpn, .pikvm]),
+    ("Data", [.datasets, .shares, .dataProtection, .backups]),
+    ("System", [.history, .cluster, .tasks, .processes, .services, .logs, .users, .console]),
     (nil, [.alerts]),
 ]
 
@@ -131,6 +139,7 @@ struct AlertItem: Identifiable, Sendable, Hashable {
 @MainActor @Observable
 class MachineSession: Identifiable {
     static let historyLength = 90
+    nonisolated static let log = Logger(subsystem: "com.karharry.homelabmanagement", category: "connection")
 
     var machine: Machine
     /// The selected machine polls quickly; the others poll slowly in the background.
@@ -218,8 +227,13 @@ class MachineSession: Identifiable {
             var failures = 0
             while !Task.isCancelled {
                 guard let self else { return }
+                let before = self.state
                 let ok = await self.poll()
                 if Task.isCancelled { return }
+                // Logged so a false "offline" alarm can be traced afterwards (Console.app, subsystem com.karharry.homelabmanagement).
+                if before != self.state, before.isFailed || self.state.isFailed {
+                    Self.log.info("\(self.displayName): \(String(describing: before)) -> \(String(describing: self.state))")
+                }
                 failures = ok ? 0 : failures + 1
                 if ok { self.failedSince = nil; History.record(self) } else if self.failedSince == nil { self.failedSince = Date() }
                 Notifier.check(self)
@@ -275,10 +289,11 @@ extension MachineSession {
     static func make(for machine: Machine) -> MachineSession {
         switch machine.kind {
         case .truenas: TrueNASSession(machine: machine)
-        case .debian, .raspios, .arch: LinuxSession(machine: machine)
+        case .debian, .raspios, .arch, .bazzite, .cachyos: LinuxSession(machine: machine)
         case .windows: WindowsSession(machine: machine)
         case .macos: MacSession(machine: machine)
         case .opnsense: OPNsenseSession(machine: machine)
+        case .proxmox: ProxmoxSession(machine: machine)
         }
     }
 }
