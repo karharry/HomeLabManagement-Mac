@@ -59,6 +59,29 @@ The Windows and Linux versions live in their own repos: [HomeLabManagement-Windo
 - **Update check** against GitHub Releases (File menu → Check for Updates)
 - Slower background polling while every window is closed or minimized
 
+## Checking for and installing updates
+
+Update management is a core part of the app. **Available Updates** in the sidebar
+(with a count of everything pending) lists, across all your machines, the OS,
+package and software updates waiting to be installed. The app checks every machine
+hourly and on demand (**Check for updates**), and each machine also has its own
+Updates page.
+
+From there you can update one machine or **Update all machines**. The app installs
+the updates over SSH, or through the machine's own API for TrueNAS, OPNsense and
+Proxmox VE, and shows the result per machine:
+
+- **macOS**: `softwareupdate` plus Homebrew (`brew upgrade`, casks included)
+- **Linux**: `apt`, or `pacman` on Arch and CachyOS, plus `rpm-ostree` and Flatpak on Bazzite
+- **Windows**: Windows Update and `winget`
+- **TrueNAS SCALE**, **OPNsense** (firmware) and **Proxmox VE** (`apt`)
+
+Before anything runs you see a confirmation that names the machines and warns
+about the ones that will restart. Machines that need a reboot afterwards get a
+**Restart** button; the app never reboots a machine on its own unless the update
+itself requires it. Updates change real systems: read the confirmation, and keep
+backups.
+
 ## Installation
 
 **Homebrew (recommended):**
